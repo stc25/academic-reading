@@ -1,12 +1,13 @@
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.models import Group
+from django.db.models import Count
 from django.shortcuts import redirect, render
 from unfold.admin import ModelAdmin
 
 from .logic.corpus import text_from_upload
 from .logic.settings import load_config
-from .models import LibraryText
+from .models import LibraryText, UploadedText
 
 
 class LibraryTextForm(forms.ModelForm):
@@ -107,3 +108,34 @@ class LibraryTextAdmin(ModelAdmin):
     @admin.action(description="Deactivate selected texts (hide from readers)")
     def deactivate(self, request, queryset):
         self.message_user(request, f"Deactivated {queryset.update(active=False)} text(s).")
+
+
+@admin.register(UploadedText)
+class UploadedTextAdmin(ModelAdmin):
+    """Texts readers uploaded themselves. Staff can look and delete; not add or edit."""
+
+    list_display = ("title", "reader", "language_name", "created_at", "turn_count")
+    list_filter = ("created_at",)
+    search_fields = ("title", "user__username", "user__email", "user__first_name", "user__last_name")
+    list_select_related = ("user",)
+    date_hierarchy = "created_at"
+    list_per_page = 50
+    fields = ("title", "reader", "language_name", "created_at", "turn_count", "body")
+    readonly_fields = fields
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(uploaded=True).annotate(_turns=Count("turns"))
+
+    def has_add_permission(self, request):
+        return False
+
+    @admin.display(description="Uploaded by", ordering="user__username")
+    def reader(self, obj):
+        user = obj.user
+        if user is None:
+            return "(anonymous)"
+        return f"{user.get_full_name() or user.get_username()} <{user.email}>" if user.email else user.get_username()
+
+    @admin.display(description="Activity turns", ordering="_turns")
+    def turn_count(self, obj):
+        return obj._turns

@@ -206,3 +206,16 @@ class LibraryText(models.Model):
             script=self.script,
             register=self.register,
         )
+
+
+class UploadedText(ReadingSession):
+    """Admin-only view of the texts readers uploaded themselves (a ReadingSession with uploaded=True).
+
+    A proxy: no table of its own. It exists so staff can see and delete uploads
+    in the admin; deleting one removes the row and, by cascade, its ActivityTurns.
+    """
+
+    class Meta:
+        proxy = True
+        verbose_name = "uploaded text"
+        verbose_name_plural = "uploaded texts"
