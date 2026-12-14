@@ -1,6 +1,6 @@
 """Views for the reading app.
 
-Server-rendered, session-scoped, no accounts. Unlike academic-reading-eng,
+Server-rendered. History is per signed-in user. Unlike academic-reading-eng,
 proficiency level and reply-language are reader choices carried in the query
 string (?level=...&reply=...) rather than fixed per text, so every link,
 button and form on the activity page threads them through explicitly.
@@ -20,11 +20,12 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_POST
 
 from .logic.annotate import body_html, locate_notes, notes_markdown, parse_notes
-from .logic.corpus import LANG_NAMES, Text, load_library, text_from_upload
+from .logic.corpus import LANG_NAMES, Text, text_from_upload
 from .logic.llm import LLMError, stream_reply
 from .logic.prompts import available_templates, build_brief, build_messages, load_prompts
 from .logic.settings import Activity, Config, load_config
 from .markdown_utils import render_markdown
+from .access import can_open, library_for, sees_every_text, visible_sessions
 from .models import ActivityTurn, CachedReply, ReadingSession
 
 
@@ -42,8 +43,21 @@ def _ensure_session_key(request) -> str:
     return request.session.session_key
 
 
+def _owner(request) -> dict:
+    """The ReadingSession filter identifying whose history this is."""
+    return {"user": request.user}
+
+
+def _owner_lookup(request) -> tuple[dict, dict]:
+    """(get_or_create lookup, extra defaults) for creating a ReadingSession."""
+    return {"user": request.user}, {"session_key": _ensure_session_key(request)}
+
+
 def _get_session(request, pk: int) -> ReadingSession:
-    return get_object_or_404(ReadingSession, pk=pk, session_key=_session_key(request))
+    session = get_object_or_404(ReadingSession, pk=pk, **_owner(request))
+    if not can_open(request.user, session):
+        raise Http404("Text not available.")
+    return session
 
 
 def _get_activity(activity_id: str, config: Config) -> Activity:
@@ -97,7 +111,7 @@ def _query(level_id: str, reply_language: str) -> str:
 # Library / upload
 # --------------------------------------------------------------------------- #
 def home_view(request):
-    _, texts = load_library()
+    texts = library_for(request.user)
 
     groups = []
     for code, name in LANG_NAMES.items():
@@ -105,31 +119,35 @@ def home_view(request):
         if pool:
             groups.append((name, pool))
 
-    history = []
-    session_key = _session_key(request)
-    if session_key:
-        history = list(
-            ReadingSession.objects.filter(session_key=session_key).order_by("-created_at")
-        )
+    history = visible_sessions(
+        request.user, ReadingSession.objects.filter(**_owner(request)).order_by("-created_at")
+    )
 
     return render(
         request,
         "reading/home.html",
-        {"groups": groups, "history": history, "lang_names": LANG_NAMES},
+        {
+            "groups": groups,
+            "history": history,
+            "lang_names": LANG_NAMES,
+            # Search and the language filter are for people who can see every text.
+            "can_search": sees_every_text(request.user),
+        },
     )
 
 
 def open_view(request, source_ref: str):
-    _, texts = load_library()
+    texts = library_for(request.user)
     text = next((t for t in texts if t.id == source_ref), None)
     if text is None:
         raise Http404("Text not found.")
 
-    _ensure_session_key(request)
+    lookup, extra = _owner_lookup(request)
     session, _created = ReadingSession.objects.get_or_create(
-        session_key=request.session.session_key,
         source_ref=f"lib:{text.id}",
+        **lookup,
         defaults=dict(
+            **extra,
             title=text.title,
             author=text.author,
             year=str(text.year) if text.year else "",
@@ -168,12 +186,13 @@ def upload_view(request):
         )
         return redirect("reading:home")
 
-    _ensure_session_key(request)
+    lookup, extra = _owner_lookup(request)
     source_ref = "upload:" + hashlib.sha1(text.body.encode("utf-8")).hexdigest()[:16]
     session, _created = ReadingSession.objects.get_or_create(
-        session_key=request.session.session_key,
         source_ref=source_ref,
+        **lookup,
         defaults=dict(
+            **extra,
             title=text.title,
             author="",
             year="",
@@ -405,25 +424,22 @@ def submit_view(request, pk: int, activity_id: str):
 
 
 def history_view(request):
-    session_key = _session_key(request)
     config = _config()
     labels = {a.id: a.label for a in config.activities}
 
     sessions_data = []
-    if session_key:
-        sessions = (
-            ReadingSession.objects.filter(session_key=session_key)
-            .prefetch_related("turns")
-            .order_by("-created_at")
-        )
-        for session in sessions:
-            activities: dict[str, dict] = {}
-            for turn in session.turns.all():  # already ordered -created_at
-                entry = activities.setdefault(
-                    turn.activity_id,
-                    {"label": labels.get(turn.activity_id, turn.activity_id), "count": 0, "latest": turn.created_at},
-                )
-                entry["count"] += 1
-            sessions_data.append({"session": session, "activities": activities.values()})
+    sessions = visible_sessions(
+        request.user,
+        ReadingSession.objects.filter(**_owner(request)).prefetch_related("turns").order_by("-created_at"),
+    )
+    for session in sessions:
+        activities: dict[str, dict] = {}
+        for turn in session.turns.all():  # already ordered -created_at
+            entry = activities.setdefault(
+                turn.activity_id,
+                {"label": labels.get(turn.activity_id, turn.activity_id), "count": 0, "latest": turn.created_at},
+            )
+            entry["count"] += 1
+        sessions_data.append({"session": session, "activities": activities.values()})
 
     return render(request, "reading/history.html", {"sessions_data": sessions_data})
